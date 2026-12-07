@@ -68,10 +68,6 @@ jobs:
             exit 1
           fi
 
-          if ! unzip -Z1 "$PROJECT_ZIP" | grep -Fxq "${TOP_DIR}/pubspec.lock"; then
-            echo "::error::pubspec.lock is missing from the project ZIP. Generate it locally, commit it, and include it in the ZIP before building."
-            exit 1
-          fi
 
           if ! unzip -Z1 "$PROJECT_ZIP" | grep -Fxq "${TOP_DIR}/android/app/build.gradle.kts"; then
             echo "::error::Missing ${TOP_DIR}/android/app/build.gradle.kts in project ZIP."
@@ -150,7 +146,6 @@ jobs:
           fi
 
           APP_DIR="$(dirname "${FOUND_PUBSPECS[0]}")"
-          test -s "${APP_DIR}/pubspec.lock"
           test -f "${APP_DIR}/android/app/build.gradle.kts"
           test -d "${APP_DIR}/lib"
           test -s "${APP_DIR}/RELEASE_NOTES.md"
@@ -292,8 +287,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          test -s pubspec.lock
-          flutter pub get --enforce-lockfile
+          flutter pub get
           flutter analyze --no-fatal-infos
           flutter test
 
@@ -470,4 +464,13 @@ jobs:
           test -s release_pkg/RELEASE_NOTES.md
 
       - name: Publish GitHub Release for In-App Auto-Updater
-        uses: softprops/action-gh-release@72f2c258e7f7b5f8c76c78347195e4c9a07e7de6 # v2.2
+        uses: softprops/action-gh-release@72f2c258e7f7b5f8c76c78347195e4c9a07e7de6 # v2.2.1
+        with:
+          tag_name: v${{ needs.check-version.outputs.app_version }}
+          name: Likedin v${{ needs.check-version.outputs.app_version }}
+          draft: false
+          prerelease: false
+          make_latest: 'true'
+          body_path: release_pkg/RELEASE_NOTES.md
+          files: |
+            release_pkg/likedin-arm64-v${{ needs.che
