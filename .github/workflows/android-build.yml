@@ -19,11 +19,12 @@ concurrency:
   cancel-in-progress: false
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   check-version:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     outputs:
       zip_path: ${{ steps.meta.outputs.zip_path }}
       app_version: ${{ steps.meta.outputs.app_version }}
@@ -31,105 +32,194 @@ jobs:
       should_build: ${{ steps.meta.outputs.should_build }}
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
 
-      - name: Detect version & exit early if release tag already exists
+      - name: Detect version, validate ZIP layout & check release tag
         id: meta
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+        shell: bash
         run: |
           set -euo pipefail
+
           mapfile -t ZIP_FILES < <(find . -maxdepth 1 -type f -iname '*.zip' -print)
           if [ "${#ZIP_FILES[@]}" -ne 1 ]; then
-            echo "Expected exactly one project ZIP in repository root, found ${#ZIP_FILES[@]}"
+            echo "::error::Expected exactly one project ZIP in repository root, found ${#ZIP_FILES[@]}"
             printf '%s\n' "${ZIP_FILES[@]}"
             exit 1
           fi
-          ZIP_PATH="${ZIP_FILES[0]}"
-          PUBSPEC_ENTRY="$(unzip -Z1 "$ZIP_PATH" | grep -E '(^|/)pubspec\.yaml$' | head -n 1)"
-          if [ -z "$PUBSPEC_ENTRY" ]; then
-            echo "::error::Could not find pubspec.yaml inside ${ZIP_PATH}"
-            exit 1
-          fi
-          VERSION="$(unzip -p "$ZIP_PATH" "$PUBSPEC_ENTRY" | grep -E '^version:' | head -n 1 | awk '{print $2}' | tr -d '\r')"
-          if [ -z "$VERSION" ]; then
-            echo "::error::Could not parse version from ${PUBSPEC_ENTRY}"
+
+          PROJECT_ZIP="${ZIP_FILES[0]}"
+          test -s "$PROJECT_ZIP"
+
+          mapfile -t PUBSPEC_ENTRIES < <(unzip -Z1 "$PROJECT_ZIP" | grep -E '^[^/]+/pubspec\.yaml$' || true)
+          if [ "${#PUBSPEC_ENTRIES[@]}" -ne 1 ]; then
+            echo "::error::Expected exactly one top-level project pubspec.yaml in ${PROJECT_ZIP}, found ${#PUBSPEC_ENTRIES[@]}"
+            printf '%s\n' "${PUBSPEC_ENTRIES[@]}"
             exit 1
           fi
 
-          if git ls-remote --exit-code --tags origin "refs/tags/v${VERSION}" >/dev/null 2>&1; then
+          PUBSPEC_ENTRY="${PUBSPEC_ENTRIES[0]}"
+          TOP_DIR="${PUBSPEC_ENTRY%/pubspec.yaml}"
+
+          VERSION="$(unzip -p "$PROJECT_ZIP" "$PUBSPEC_ENTRY" | awk '$1 == "version:" {print $2; exit}' | tr -d '\r')"
+          if [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+\+[0-9]+$ ]]; then
+            echo "::error::Expected pubspec version in semver+build format (for example 3.5.2+221); got '${VERSION}'."
+            exit 1
+          fi
+
+          if ! unzip -Z1 "$PROJECT_ZIP" | grep -Fxq "${TOP_DIR}/pubspec.lock"; then
+            echo "::error::pubspec.lock is missing from the project ZIP. Generate it locally, commit it, and include it in the ZIP before building."
+            exit 1
+          fi
+
+          if ! unzip -Z1 "$PROJECT_ZIP" | grep -Fxq "${TOP_DIR}/android/app/build.gradle.kts"; then
+            echo "::error::Missing ${TOP_DIR}/android/app/build.gradle.kts in project ZIP."
+            exit 1
+          fi
+          if ! unzip -Z1 "$PROJECT_ZIP" | grep -Fxq "${TOP_DIR}/RELEASE_NOTES.md"; then
+            echo "::error::Missing ${TOP_DIR}/RELEASE_NOTES.md in project ZIP."
+            exit 1
+          fi
+          if ! unzip -p "$PROJECT_ZIP" "${TOP_DIR}/RELEASE_NOTES.md" | grep -q '[^[:space:]]'; then
+            echo "::error::RELEASE_NOTES.md is empty."
+            exit 1
+          fi
+
+          set +e
+          git ls-remote --exit-code --tags origin "refs/tags/v${VERSION}" >/dev/null 2>&1
+          LS_RC=$?
+          set -e
+
+          if [ "$LS_RC" -eq 0 ]; then
             TAG_EXISTS="true"
-          else
+          elif [ "$LS_RC" -eq 2 ]; then
             TAG_EXISTS="false"
+          else
+            echo "::error::git ls-remote failed with exit code ${LS_RC} while checking tag v${VERSION}."
+            exit 1
           fi
 
-          if [ "$TAG_EXISTS" = "true" ] && [ "${{ github.event_name }}" = "push" ]; then
+          if [ "$TAG_EXISTS" = "true" ] && [ "$EVENT_NAME" = "push" ]; then
             SHOULD_BUILD="false"
-            echo "::notice::Tag v${VERSION} already exists on origin. Exiting early before Java/Flutter setup to save build minutes. Bump version in pubspec.yaml to build a new release."
+            echo "::notice::Tag v${VERSION} already exists on origin. Skipping build."
           else
             SHOULD_BUILD="true"
             if [ "$TAG_EXISTS" = "true" ]; then
-              echo "::notice::Manual workflow_dispatch for existing tag v${VERSION}: building artifacts only (GitHub Release publish will be skipped)."
+              echo "::notice::Manual workflow_dispatch for existing tag v${VERSION}: build artifacts only; publishing is disabled."
             fi
           fi
 
-          echo "zip_path=${ZIP_PATH}" >> "$GITHUB_OUTPUT"
-          echo "app_version=${VERSION}" >> "$GITHUB_OUTPUT"
-          echo "tag_exists=${TAG_EXISTS}" >> "$GITHUB_OUTPUT"
-          echo "should_build=${SHOULD_BUILD}" >> "$GITHUB_OUTPUT"
+          {
+            echo "zip_path=${PROJECT_ZIP}"
+            echo "app_version=${VERSION}"
+            echo "tag_exists=${TAG_EXISTS}"
+            echo "should_build=${SHOULD_BUILD}"
+          } >> "$GITHUB_OUTPUT"
 
   build:
     needs: check-version
     if: needs.check-version.outputs.should_build == 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    outputs:
+      release_signed: ${{ steps.signing.outputs.release_signed }}
     env:
+      PROJECT_ZIP: ${{ needs.check-version.outputs.zip_path }}
       APP_VERSION: ${{ needs.check-version.outputs.app_version }}
       RELEASE_TAG_EXISTS: ${{ needs.check-version.outputs.tag_exists }}
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
 
-      - name: Extract project ZIP
+      - name: Extract and validate project directory
+        shell: bash
         run: |
           set -euo pipefail
+          test -s "$PROJECT_ZIP"
           rm -rf build_src
           mkdir -p build_src
-          unzip -q "${{ needs.check-version.outputs.zip_path }}" -d build_src
-          PUBSPEC_PATH="$(find build_src -maxdepth 3 -name pubspec.yaml | head -n 1)"
-          APP_DIR="$(dirname "$PUBSPEC_PATH")"
-          echo "APP_DIR=$APP_DIR" >> "$GITHUB_ENV"
-          echo "Extracted $APP_DIR (version $APP_VERSION)"
+          unzip -q "$PROJECT_ZIP" -d build_src
+
+          mapfile -t FOUND_PUBSPECS < <(find build_src -mindepth 2 -maxdepth 2 -name pubspec.yaml -print)
+          if [ "${#FOUND_PUBSPECS[@]}" -ne 1 ]; then
+            echo "::error::Expected exactly one extracted project directory with pubspec.yaml, found ${#FOUND_PUBSPECS[@]}"
+            exit 1
+          fi
+
+          APP_DIR="$(dirname "${FOUND_PUBSPECS[0]}")"
+          test -s "${APP_DIR}/pubspec.lock"
+          test -f "${APP_DIR}/android/app/build.gradle.kts"
+          test -d "${APP_DIR}/lib"
+          test -s "${APP_DIR}/RELEASE_NOTES.md"
+
+          echo "APP_DIR=${APP_DIR}" >> "$GITHUB_ENV"
+          echo "Extracted ${APP_DIR} (version ${APP_VERSION})"
 
       - name: Set up Java 17
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@c5195e075a0e363b094b4d279b67b039a7639a6b # v4.7.0
         with:
           distribution: temurin
           java-version: '17'
 
       - name: Set up Flutter (pinned stable)
-        uses: subosito/flutter-action@v2
+        uses: subosito/flutter-action@43f70a2395679b0363f95462f1252f8c7a3b90c6 # v2.20.0
         with:
           flutter-version: '3.50.1'
           channel: 'stable'
           cache: true
 
-      - name: Configure Android release signing (fail closed)
+      - name: Configure Android release signing
+        id: signing
         env:
           ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
           ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
           ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
           ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
           ALLOW_DEBUG_SIGNING: ${{ github.event.inputs.allow_debug_signing || 'false' }}
+        shell: bash
         run: |
           set -euo pipefail
-          if [ -n "$ANDROID_KEYSTORE_BASE64" ] && [ -n "$ANDROID_KEYSTORE_PASSWORD" ] && [ -n "$ANDROID_KEY_ALIAS" ] && [ -n "$ANDROID_KEY_PASSWORD" ]; then
-            echo "$ANDROID_KEYSTORE_BASE64" | base64 --decode > "$APP_DIR/android/upload-keystore.jks"
+
+          if [ -n "$ANDROID_KEYSTORE_BASE64" ] &&
+             [ -n "$ANDROID_KEYSTORE_PASSWORD" ] &&
+             [ -n "$ANDROID_KEY_ALIAS" ] &&
+             [ -n "$ANDROID_KEY_PASSWORD" ]; then
+
+            printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 --decode > "$APP_DIR/android/upload-keystore.jks"
+            test -s "$APP_DIR/android/upload-keystore.jks"
+
             printf 'storePassword=%s\nkeyPassword=%s\nkeyAlias=%s\nstoreFile=../upload-keystore.jks\n' \
-              "$ANDROID_KEYSTORE_PASSWORD" "$ANDROID_KEY_PASSWORD" "$ANDROID_KEY_ALIAS" > "$APP_DIR/android/key.properties"
+              "$ANDROID_KEYSTORE_PASSWORD" "$ANDROID_KEY_PASSWORD" "$ANDROID_KEY_ALIAS" \
+              > "$APP_DIR/android/key.properties"
+
+            # Derive the expected certificate fingerprint from the existing keystore.
+            # No separate GitHub secret is required.
+            KEYSTORE_CERT_SHA256="$(keytool -exportcert \\
+              -alias "$ANDROID_KEY_ALIAS" \\
+              -keystore "$APP_DIR/android/upload-keystore.jks" \\
+              -storepass "$ANDROID_KEYSTORE_PASSWORD" | sha256sum | awk '{print tolower($1)}')"
+            if [[ ! "$KEYSTORE_CERT_SHA256" =~ ^[0-9a-f]{64}$ ]]; then
+              echo "::error::Could not derive a valid SHA-256 fingerprint from the release keystore."
+              exit 1
+            fi
+
+            echo "EXPECTED_SIGNING_CERT_SHA256=${KEYSTORE_CERT_SHA256}" >> "$GITHUB_ENV"
             echo "IS_RELEASE_SIGNED=true" >> "$GITHUB_ENV"
-            echo "Release keystore configured."
-          elif [ "$ALLOW_DEBUG_SIGNING" = "true" ]; then
+            echo "release_signed=true" >> "$GITHUB_OUTPUT"
+            echo "Release keystore configured; certificate fingerprint derived from keystore."
+          elif [ -z "$ANDROID_KEYSTORE_BASE64" ] &&
+               [ -z "$ANDROID_KEYSTORE_PASSWORD" ] &&
+               [ -z "$ANDROID_KEY_ALIAS" ] &&
+               [ -z "$ANDROID_KEY_PASSWORD" ] &&
+               [ "$ALLOW_DEBUG_SIGNING" = "true" ] &&
+               [ "$GITHUB_EVENT_NAME" = "workflow_dispatch" ]; then
             echo "ORG_GRADLE_PROJECT_allowDebugReleaseSigning=true" >> "$GITHUB_ENV"
             echo "IS_RELEASE_SIGNED=false" >> "$GITHUB_ENV"
-            echo "::warning::Building with explicit debug-signing override (test only)."
+            echo "release_signed=false" >> "$GITHUB_OUTPUT"
+            echo "::warning::Building with explicit debug-signing override. This artifact is test-only and cannot be published."
           else
             echo "::error::Missing ANDROID_KEYSTORE_* release signing secrets. Refusing to silently build a debug-signed release APK."
             exit 1
@@ -137,6 +227,7 @@ jobs:
 
       - name: Bundle & verify pinned Noto Color Emoji v2.051 font
         working-directory: ${{ env.APP_DIR }}
+        shell: bash
         run: |
           set -euo pipefail
           FONT_PATH="assets/fonts/NotoColorEmoji.ttf"
@@ -149,7 +240,7 @@ jobs:
             curl -fL --retry 3 --retry-delay 2 \
               "https://raw.githubusercontent.com/googlefonts/noto-emoji/${PINNED_COMMIT}/fonts/NotoColorEmoji.ttf" \
               -o "$FONT_PATH" \
-            || curl -fL --retry 3 --retry-delay 2 \
+              || curl -fL --retry 3 --retry-delay 2 \
               "https://cdn.jsdelivr.net/gh/googlefonts/noto-emoji@${PINNED_COMMIT}/fonts/NotoColorEmoji.ttf" \
               -o "$FONT_PATH"
           fi
@@ -160,9 +251,8 @@ jobs:
             exit 1
           fi
 
-          echo "${EXPECTED_SHA256}  ${FONT_PATH}" | sha256sum -c -
+          echo "${EXPECTED_SHA256} ${FONT_PATH}" | sha256sum -c -
 
-          # Verify TrueType cmap format 12 contains every Unicode 16 emoji used in Likedin.
           python3 - "$FONT_PATH" <<'PY'
           import struct, sys
           data = open(sys.argv[1], 'rb').read()
@@ -191,68 +281,193 @@ jobs:
           assert groups, "Missing format 12 cmap subtable in NotoColorEmoji.ttf"
           required = [0x1FAE9, 0x1FAC6, 0x1FADF, 0x1FA89]
           for cp in required:
-              found = any(start <= cp <= end for start, end, _ in groups)
-              assert found, f"Missing required Unicode 16 glyph U+{cp:04X} in NotoColorEmoji.ttf"
-          print("Verified NotoColorEmoji.ttf v2.051 SHA-256, size, and Unicode 16 glyphs:", [f"U+{c:04X}" for c in required])
+              assert any(start <= cp <= end for start, end, _ in groups), \
+                  f"Missing required Unicode 16 glyph U+{cp:04X} in NotoColorEmoji.ttf"
+          print("Verified NotoColorEmoji.ttf v2.051 SHA-256, size, and Unicode 16 glyphs:",
+                [f"U+{c:04X}" for c in required])
           PY
 
       - name: Fetch dependencies, analyze & test
         working-directory: ${{ env.APP_DIR }}
+        shell: bash
         run: |
           set -euo pipefail
-          flutter pub get
+          test -s pubspec.lock
+          flutter pub get --enforce-lockfile
           flutter analyze --no-fatal-infos
           flutter test
 
-      - name: Build compact ARM64 release APK & SHA-256 checksum
+      - name: Build, verify and package ARM64 APK
         working-directory: ${{ env.APP_DIR }}
+        shell: bash
         run: |
           set -euo pipefail
+
           flutter build apk --release \
             --target-platform android-arm64 \
             --obfuscate \
             --split-debug-info=build/debug-info
-          APK_NAME="likedin-arm64-v${APP_VERSION}.apk"
-          cp build/app/outputs/flutter-apk/app-release.apk "$GITHUB_WORKSPACE/${APK_NAME}"
-          (cd "$GITHUB_WORKSPACE" && sha256sum "${APK_NAME}" > "${APK_NAME}.sha256")
-          ls -lh "$GITHUB_WORKSPACE/${APK_NAME}" "$GITHUB_WORKSPACE/${APK_NAME}.sha256"
+
+          BUILT_APK="build/app/outputs/flutter-apk/app-release.apk"
+          test -s "$BUILT_APK"
+
+          EXPECTED_SEMVER="${APP_VERSION%%+*}"
+          EXPECTED_VERSION_CODE="${APP_VERSION##*+}"
+          if [ "$EXPECTED_VERSION_CODE" = "$APP_VERSION" ]; then
+            echo "::error::Version must include a +buildNumber (for example 3.5.2+221)."
+            exit 1
+          fi
+
+          if [ "$IS_RELEASE_SIGNED" = "true" ]; then
+            ARTIFACT_BASE="likedin-arm64-v${APP_VERSION}"
+          else
+            ARTIFACT_BASE="likedin-arm64-test-v${APP_VERSION}"
+            printf 'TEST-ONLY ARTIFACT: Debug-signed build for verification only; do not distribute as a release.\n' \
+              > "$GITHUB_WORKSPACE/TEST_ARTIFACT_WARNING.txt"
+          fi
+
+          APK_NAME="${ARTIFACT_BASE}.apk"
+          cp "$BUILT_APK" "$GITHUB_WORKSPACE/${APK_NAME}"
+          APK="$GITHUB_WORKSPACE/${APK_NAME}"
+
+          # Require Android build-tools; do not silently skip verification.
+          BUILD_TOOLS_DIR="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-$HOME/Android/Sdk}}/build-tools"
+          APKSIGNER="$(find "$BUILD_TOOLS_DIR" -type f -name apksigner 2>/dev/null | sort -V | tail -n 1)"
+          AAPT2="$(find "$BUILD_TOOLS_DIR" -type f -name aapt2 2>/dev/null | sort -V | tail -n 1)"
+
+          if [ -z "$APKSIGNER" ] || [ ! -x "$APKSIGNER" ]; then
+            echo "::error::apksigner was not found in Android build-tools."
+            exit 1
+          fi
+          if [ -z "$AAPT2" ] || [ ! -x "$AAPT2" ]; then
+            echo "::error::aapt2 was not found in Android build-tools."
+            exit 1
+          fi
+
+          SIGNATURE_OUTPUT="$("$APKSIGNER" verify --verbose --print-certs "$APK" 2>&1)"
+          printf '%s\n' "$SIGNATURE_OUTPUT"
+          CERT_SHA256="$(printf '%s\n' "$SIGNATURE_OUTPUT" | awk -F': ' '/certificate SHA-256 digest:/ {print tolower($2); exit}')"
+          if [ -z "$CERT_SHA256" ]; then
+            echo "::error::Could not read APK signing certificate SHA-256 fingerprint."
+            exit 1
+          fi
+
+          if [ "$IS_RELEASE_SIGNED" = "true" ]; then
+            if [ "$CERT_SHA256" != "$EXPECTED_SIGNING_CERT_SHA256" ]; then
+              echo "::error::APK signing certificate does not match the certificate in the configured release keystore."
+              exit 1
+            fi
+            echo "Verified APK certificate against the configured release keystore."
+          else
+            echo "::notice::Debug-signing override: certificate validity checked, but this APK is test-only."
+          fi
+
+          BADGING="$("$AAPT2" dump badging "$APK")"
+          PACKAGE_NAME="$(printf '%s\n' "$BADGING" | sed -n "s/^package: name='\([^']*\)'.*/\1/p" | head -n 1)"
+          VERSION_NAME="$(printf '%s\n' "$BADGING" | sed -n "s/^package:.*versionName='\([^']*\)'.*/\1/p" | head -n 1)"
+          VERSION_CODE="$(printf '%s\n' "$BADGING" | sed -n "s/^package:.*versionCode='\([^']*\)'.*/\1/p" | head -n 1)"
+
+          [ "$PACKAGE_NAME" = "com.example.likedin" ] || {
+            echo "::error::Wrong APK package ID: expected com.example.likedin, got '${PACKAGE_NAME}'."
+            exit 1
+          }
+          [ "$VERSION_NAME" = "$EXPECTED_SEMVER" ] || {
+            echo "::error::Wrong APK versionName: expected ${EXPECTED_SEMVER}, got '${VERSION_NAME}'."
+            exit 1
+          }
+          [ "$VERSION_CODE" = "$EXPECTED_VERSION_CODE" ] || {
+            echo "::error::Wrong APK versionCode: expected ${EXPECTED_VERSION_CODE}, got '${VERSION_CODE}'."
+            exit 1
+          }
+
+          if ! unzip -Z1 "$APK" | grep -Eq '^lib/arm64-v8a/[^/]+$'; then
+            echo "::error::APK does not contain ARM64 native libraries (lib/arm64-v8a/)."
+            exit 1
+          fi
+
+          (cd "$GITHUB_WORKSPACE" && sha256sum "$APK_NAME" > "${APK_NAME}.sha256")
+          echo "APK_NAME=${APK_NAME}" >> "$GITHUB_ENV"
+          ls -lh "$APK" "$GITHUB_WORKSPACE/${APK_NAME}.sha256"
           cat "$GITHUB_WORKSPACE/${APK_NAME}.sha256"
 
-      - name: Upload APK & SHA-256 artifacts
-        uses: actions/upload-artifact@v4
+      - name: Upload release APK & checksum
+        if: steps.signing.outputs.release_signed == 'true'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: likedin-arm64-release-v${{ env.APP_VERSION }}
           path: |
             likedin-arm64-v${{ env.APP_VERSION }}.apk
             likedin-arm64-v${{ env.APP_VERSION }}.apk.sha256
+          retention-days: 30
+          if-no-files-found: error
+
+      - name: Upload debug-signed test APK & checksum
+        if: steps.signing.outputs.release_signed == 'false'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: likedin-arm64-test-v${{ env.APP_VERSION }}
+          path: |
+            likedin-arm64-test-v${{ env.APP_VERSION }}.apk
+            likedin-arm64-test-v${{ env.APP_VERSION }}.apk.sha256
+            TEST_ARTIFACT_WARNING.txt
+          retention-days: 14
+          if-no-files-found: error
 
       - name: Upload obfuscation debug symbols
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: likedin-debug-symbols-v${{ env.APP_VERSION }}
-          path: ${{ env.APP_DIR }}/build/debug-info
+          path: ${{ env.APP_DIR }}/build/debug-info/
           retention-days: 90
+          if-no-files-found: error
 
-      - name: Verify dynamic release notes exist
-        working-directory: ${{ env.APP_DIR }}
+  publish:
+    needs: [ check-version, build ]
+    if: >-
+      needs.check-version.outputs.should_build == 'true' &&
+      needs.check-version.outputs.tag_exists != 'true' &&
+      needs.build.outputs.release_signed == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    env:
+      PROJECT_ZIP: ${{ needs.check-version.outputs.zip_path }}
+      APP_VERSION: ${{ needs.check-version.outputs.app_version }}
+    steps:
+      - name: Download release APK & checksum
+        uses: actions/download-artifact@95815c38f2ea673d743b0c498b50a50649e3169f # v4.1.8
+        with:
+          name: likedin-arm64-release-v${{ needs.check-version.outputs.app_version }}
+          path: release_pkg
+
+      - name: Verify APK SHA-256 before publishing
+        shell: bash
         run: |
           set -euo pipefail
-          if [ ! -s RELEASE_NOTES.md ]; then
-            echo "::error::Missing or empty RELEASE_NOTES.md in project root."
+          APK_NAME="likedin-arm64-v${APP_VERSION}.apk"
+          test -s "release_pkg/${APK_NAME}"
+          test -s "release_pkg/${APK_NAME}.sha256"
+          (cd release_pkg && sha256sum -c "${APK_NAME}.sha256")
+
+      - name: Checkout repository to access project ZIP
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - name: Extract RELEASE_NOTES.md from project ZIP
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -s "$PROJECT_ZIP"
+
+          mapfile -t PUBSPEC_ENTRIES < <(unzip -Z1 "$PROJECT_ZIP" | grep -E '^[^/]+/pubspec\.yaml$' || true)
+          if [ "${#PUBSPEC_ENTRIES[@]}" -ne 1 ]; then
+            echo "::error::Expected exactly one top-level pubspec.yaml while extracting release notes."
             exit 1
           fi
-          cat RELEASE_NOTES.md
+
+          TOP_DIR="${PUBSPEC_ENTRIES[0]%/pubspec.yaml}"
+          unzip -p "$PROJECT_ZIP" "${TOP_DIR}/RELEASE_NOTES.md" > release_pkg/RELEASE_NOTES.md
+          test -s release_pkg/RELEASE_NOTES.md
 
       - name: Publish GitHub Release for In-App Auto-Updater
-        if: env.IS_RELEASE_SIGNED == 'true' && env.RELEASE_TAG_EXISTS != 'true'
-        uses: softprops/action-gh-release@v3
-        with:
-          tag_name: v${{ env.APP_VERSION }}
-          name: Likedin v${{ env.APP_VERSION }}
-          draft: false
-          prerelease: false
-          make_latest: 'true'
-          body_path: ${{ env.APP_DIR }}/RELEASE_NOTES.md
-          files: |
-            likedin-arm64-v${{ env.APP_VERSION }}.apk
-            likedin-arm64-v${{ env.APP_VERSION }}.apk.sha256
+        uses: softprops/action-gh-release@72f2c258e7f7b5f8c76c78347195e4c9a07e7de6 # v2.2
