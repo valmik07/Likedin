@@ -192,9 +192,9 @@ jobs:
 
             # Derive the expected certificate fingerprint from the existing keystore.
             # No separate GitHub secret is required.
-            KEYSTORE_CERT_SHA256="$(keytool -exportcert \\
-              -alias "$ANDROID_KEY_ALIAS" \\
-              -keystore "$APP_DIR/android/upload-keystore.jks" \\
+            KEYSTORE_CERT_SHA256="$(keytool -exportcert \
+              -alias "$ANDROID_KEY_ALIAS" \
+              -keystore "$APP_DIR/android/upload-keystore.jks" \
               -storepass "$ANDROID_KEYSTORE_PASSWORD" | sha256sum | awk '{print tolower($1)}')"
             if [[ ! "$KEYSTORE_CERT_SHA256" =~ ^[0-9a-f]{64}$ ]]; then
               echo "::error::Could not derive a valid SHA-256 fingerprint from the release keystore."
