@@ -64,7 +64,7 @@ jobs:
 
           VERSION="$(unzip -p "$PROJECT_ZIP" "$PUBSPEC_ENTRY" | awk '$1 == "version:" {print $2; exit}' | tr -d '\r')"
           if [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+\+[0-9]+$ ]]; then
-            echo "::error::Expected pubspec version in semver+build format (for example 3.5.2+221); got '${VERSION}'."
+            echo "::error::Expected pubspec version in semver+build format (for example 3.5.3+222); got '${VERSION}'."
             exit 1
           fi
 
@@ -305,7 +305,7 @@ jobs:
           EXPECTED_SEMVER="${APP_VERSION%%+*}"
           EXPECTED_VERSION_CODE="${APP_VERSION##*+}"
           if [ "$EXPECTED_VERSION_CODE" = "$APP_VERSION" ]; then
-            echo "::error::Version must include a +buildNumber (for example 3.5.2+221)."
+            echo "::error::Version must include a +buildNumber (for example 3.5.3+222)."
             exit 1
           fi
 
@@ -425,8 +425,11 @@ jobs:
       PROJECT_ZIP: ${{ needs.check-version.outputs.zip_path }}
       APP_VERSION: ${{ needs.check-version.outputs.app_version }}
     steps:
+      - name: Checkout repository to access project ZIP
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
       - name: Download release APK & checksum
-        uses: actions/download-artifact@95815c38f2ea673d743b0c498b50a50649e3169f # v4.1.8
+        uses: actions/download-artifact@v4
         with:
           name: likedin-arm64-release-v${{ needs.check-version.outputs.app_version }}
           path: release_pkg
@@ -439,9 +442,6 @@ jobs:
           test -s "release_pkg/${APK_NAME}"
           test -s "release_pkg/${APK_NAME}.sha256"
           (cd release_pkg && sha256sum -c "${APK_NAME}.sha256")
-
-      - name: Checkout repository to access project ZIP
-        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
 
       - name: Extract RELEASE_NOTES.md from project ZIP
         shell: bash
@@ -460,7 +460,7 @@ jobs:
           test -s release_pkg/RELEASE_NOTES.md
 
       - name: Publish GitHub Release for In-App Auto-Updater
-        uses: softprops/action-gh-release@72f2c258e7f7b5f8c76c78347195e4c9a07e7de6 # v2.2.1
+        uses: softprops/action-gh-release@v3
         with:
           tag_name: v${{ needs.check-version.outputs.app_version }}
           name: Likedin v${{ needs.check-version.outputs.app_version }}
