@@ -68,7 +68,6 @@ jobs:
             exit 1
           fi
 
-
           if ! unzip -Z1 "$PROJECT_ZIP" | grep -Fxq "${TOP_DIR}/android/app/build.gradle.kts"; then
             echo "::error::Missing ${TOP_DIR}/android/app/build.gradle.kts in project ZIP."
             exit 1
@@ -190,8 +189,6 @@ jobs:
               "$ANDROID_KEYSTORE_PASSWORD" "$ANDROID_KEY_PASSWORD" "$ANDROID_KEY_ALIAS" \
               > "$APP_DIR/android/key.properties"
 
-            # Derive the expected certificate fingerprint from the existing keystore.
-            # No separate GitHub secret is required.
             KEYSTORE_CERT_SHA256="$(keytool -exportcert \
               -alias "$ANDROID_KEY_ALIAS" \
               -keystore "$APP_DIR/android/upload-keystore.jks" \
@@ -324,7 +321,6 @@ jobs:
           cp "$BUILT_APK" "$GITHUB_WORKSPACE/${APK_NAME}"
           APK="$GITHUB_WORKSPACE/${APK_NAME}"
 
-          # Require Android build-tools; do not silently skip verification.
           BUILD_TOOLS_DIR="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-$HOME/Android/Sdk}}/build-tools"
           APKSIGNER="$(find "$BUILD_TOOLS_DIR" -type f -name apksigner 2>/dev/null | sort -V | tail -n 1)"
           AAPT2="$(find "$BUILD_TOOLS_DIR" -type f -name aapt2 2>/dev/null | sort -V | tail -n 1)"
@@ -340,9 +336,9 @@ jobs:
 
           SIGNATURE_OUTPUT="$("$APKSIGNER" verify --verbose --print-certs "$APK" 2>&1)"
           printf '%s\n' "$SIGNATURE_OUTPUT"
-          CERT_SHA256="$(printf '%s\n' "$SIGNATURE_OUTPUT" | awk -F': ' '/certificate SHA-256 digest:/ {print tolower($2); exit}')"
-          if [ -z "$CERT_SHA256" ]; then
-            echo "::error::Could not read APK signing certificate SHA-256 fingerprint."
+          CERT_SHA256="$(printf '%s\n' "$SIGNATURE_OUTPUT" | awk -F': ' '/certificate SHA-256 digest:/ {gsub(/[^0-9a-fA-F]/, "", $NF); print tolower($NF); exit}')"
+          if [[ ! "$CERT_SHA256" =~ ^[0-9a-f]{64}$ ]]; then
+            echo "::error::Could not read a valid APK signing certificate SHA-256 fingerprint (got '${CERT_SHA256}')."
             exit 1
           fi
 
