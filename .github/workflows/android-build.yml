@@ -22,7 +22,7 @@ jobs:
       - name: Locate or extract Likedin source
         shell: pwsh
         run: |
-          $zip = Get-ChildItem -Path . -Filter "Likedin_v*.zip" | Sort-Object LastWriteTime -Descending | Select-Object -First 1
+          $zip = Get-ChildItem -Path . -Filter "Likedin_v*.zip" | Sort-Object Name -Descending | Select-Object -First 1
           if ($zip) {
             Write-Host "Extracting $($zip.Name)..."
             Expand-Archive -Path $zip.FullName -DestinationPath build_src -Force
