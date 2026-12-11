@@ -45,6 +45,8 @@ jobs:
       - name: Analyze & build Windows release
         shell: pwsh
         working-directory: ${{ env.SRC_DIR }}
+        env:
+          CMAKE_POLICY_VERSION_MINIMUM: "3.5"
         run: |
           flutter analyze --no-fatal-infos
           flutter build windows --release
