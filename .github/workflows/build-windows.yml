@@ -63,23 +63,35 @@ jobs:
         run: |
           flutter analyze --no-fatal-infos
           flutter test
-          flutter build windows --release
+          flutter build windows --release --obfuscate --split-debug-info=build/debug-info
 
-      - name: Package portable Windows ZIP
+      - name: Package Inno Setup Installer (.exe) & Portable ZIP
         shell: pwsh
         working-directory: ${{ env.SRC_DIR }}
         run: |
           $outDir = "$env:GITHUB_WORKSPACE\windows_out"
           New-Item -ItemType Directory -Force -Path $outDir | Out-Null
+
           $zipName = "Likedin-Windows-x64-v$($env:APP_VERSION).zip"
           Compress-Archive -Path "build\windows\x64\runner\Release\*" -DestinationPath "$outDir\$zipName" -Force
+
+          $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) {
+            choco install innosetup -y
+          }
+          if ((Test-Path $iscc) -and (Test-Path "windows_installer\likedin_setup.iss")) {
+            & $iscc "/DMyAppVersion=$($env:APP_VERSION)" "/DMySourceDir=$PWD\build\windows\x64\runner\Release" "/DMyOutputDir=$outDir" "windows_installer\likedin_setup.iss"
+          } else {
+            Write-Warning "ISCC.exe or windows_installer/likedin_setup.iss not found; portable ZIP only."
+          }
+
           if (Test-Path "RELEASE_NOTES.md") {
             Copy-Item "RELEASE_NOTES.md" "$env:GITHUB_WORKSPACE\RELEASE_NOTES.md" -Force
           } else {
             "Likedin Windows $($env:TAG_NAME)" | Out-File -FilePath "$env:GITHUB_WORKSPACE\RELEASE_NOTES.md" -Encoding utf8
           }
 
-      - name: Upload Windows x64 artifact
+      - name: Upload Windows x64 artifacts
         uses: actions/upload-artifact@v4
         with:
           name: Likedin-Windows-x64
