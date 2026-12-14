@@ -22,6 +22,9 @@ jobs:
           distribution: 'temurin'
           java-version: '17'
 
+      - name: Set up Gradle cache
+        uses: gradle/actions/setup-gradle@v4
+
       - name: Set up Flutter
         uses: subosito/flutter-action@v2
         with:
@@ -82,7 +85,24 @@ jobs:
         shell: bash
         working-directory: ${{ env.SRC_DIR }}
         run: |
-          flutter build apk --release --target-platform android-arm64 ${ALLOW_DEBUG_SIGN:-}
+          MAX_ATTEMPTS=4
+          DELAY=15
+          ATTEMPT=1
+          while true; do
+            echo "Android release build attempt $ATTEMPT of $MAX_ATTEMPTS..."
+            if flutter build apk --release --target-platform android-arm64 ${ALLOW_DEBUG_SIGN:-}; then
+              break
+            fi
+            if [ "$ATTEMPT" -ge "$MAX_ATTEMPTS" ]; then
+              echo "::error::Android APK build failed after $MAX_ATTEMPTS attempts."
+              exit 1
+            fi
+            echo "::warning::Gradle build failed (attempt $ATTEMPT/$MAX_ATTEMPTS). Waiting ${DELAY}s before retrying..."
+            sleep "$DELAY"
+            DELAY=$((DELAY * 2))
+            ATTEMPT=$((ATTEMPT + 1))
+          done
+
           mkdir -p "$GITHUB_WORKSPACE/android_out"
           APK_NAME="likedin-arm64-v${APP_VERSION}.apk"
           cp build/app/outputs/flutter-apk/app-release.apk "$GITHUB_WORKSPACE/android_out/$APK_NAME"
