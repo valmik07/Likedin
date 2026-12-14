@@ -1,87 +1,16 @@
-name: Build & Release Likedin
+name: Build & Release Likedin (Android)
 
 on:
   push:
     branches: [ main ]
   workflow_dispatch:
-    inputs:
-      target:
-        description: 'Which platform(s) to build and release'
-        required: true
-        default: 'both'
-        type: choice
-        options:
-          - both
-          - android
-          - windows
 
 permissions:
   contents: write
 
 jobs:
-  plan:
-    name: Resolve Target & Version
-    runs-on: ubuntu-latest
-    outputs:
-      run_android: ${{ steps.resolve.outputs.run_android }}
-      run_windows: ${{ steps.resolve.outputs.run_windows }}
-      version: ${{ steps.resolve.outputs.version }}
-      tag_name: ${{ steps.resolve.outputs.tag_name }}
-      make_latest: ${{ steps.resolve.outputs.make_latest }}
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Determine platform target & app version
-        id: resolve
-        shell: bash
-        run: |
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            TARGET="${{ inputs.target }}"
-          else
-            MSG=$(git log -1 --pretty=%B | tr '[:upper:]' '[:lower:]')
-            if echo "$MSG" | grep -qE '\[android(-only)?\]'; then
-              TARGET="android"
-            elif echo "$MSG" | grep -qE '\[windows(-only)?\]'; then
-              TARGET="windows"
-            else
-              TARGET="both"
-            fi
-          fi
-
-          RUN_ANDROID="false"
-          RUN_WINDOWS="false"
-          if [ "$TARGET" = "both" ] || [ "$TARGET" = "android" ]; then RUN_ANDROID="true"; fi
-          if [ "$TARGET" = "both" ] || [ "$TARGET" = "windows" ]; then RUN_WINDOWS="true"; fi
-
-          ZIP_FILE=$(ls -1 Likedin_v*.zip 2>/dev/null | sort -V | tail -n 1 || true)
-          if [ -n "$ZIP_FILE" ]; then
-            unzip -q "$ZIP_FILE" -d plan_src
-            PUBSPEC=$(find plan_src -maxdepth 2 -name pubspec.yaml | head -n 1)
-          else
-            PUBSPEC="pubspec.yaml"
-          fi
-
-          VERSION=$(grep -E '^version:' "$PUBSPEC" | head -n 1 | awk '{print $2}' | tr -d '\r')
-          if [ "$RUN_ANDROID" = "true" ]; then
-            TAG_NAME="v${VERSION}"
-            MAKE_LATEST="true"
-          else
-            TAG_NAME="v${VERSION}-windows"
-            MAKE_LATEST="false"
-          fi
-
-          echo "Target=$TARGET | Version=$VERSION | Tag=$TAG_NAME | MakeLatest=$MAKE_LATEST"
-          echo "run_android=$RUN_ANDROID" >> "$GITHUB_OUTPUT"
-          echo "run_windows=$RUN_WINDOWS" >> "$GITHUB_OUTPUT"
-          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
-          echo "tag_name=$TAG_NAME" >> "$GITHUB_OUTPUT"
-          echo "make_latest=$MAKE_LATEST" >> "$GITHUB_OUTPUT"
-
   build-android:
-    name: Build Android ARM64 APK
-    needs: plan
-    if: needs.plan.outputs.run_android == 'true'
+    name: Build & Release Android ARM64 APK
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -99,7 +28,7 @@ jobs:
           channel: 'stable'
           cache: true
 
-      - name: Locate or extract Likedin source
+      - name: Locate or extract Likedin source & resolve version
         shell: bash
         run: |
           ZIP_FILE=$(ls -1 Likedin_v*.zip 2>/dev/null | sort -V | tail -n 1 || true)
@@ -107,10 +36,16 @@ jobs:
             echo "Extracting $ZIP_FILE..."
             unzip -q "$ZIP_FILE" -d build_src
             INNER=$(find build_src -mindepth 1 -maxdepth 1 -type d | head -n 1)
-            echo "SRC_DIR=$PWD/$INNER" >> "$GITHUB_ENV"
+            SRC_DIR="$PWD/$INNER"
           else
-            echo "SRC_DIR=$PWD" >> "$GITHUB_ENV"
+            SRC_DIR="$PWD"
           fi
+
+          VERSION=$(grep -E '^version:' "$SRC_DIR/pubspec.yaml" | head -n 1 | awk '{print $2}' | tr -d '\r')
+          echo "SRC_DIR=$SRC_DIR" >> "$GITHUB_ENV"
+          echo "APP_VERSION=$VERSION" >> "$GITHUB_ENV"
+          echo "TAG_NAME=v${VERSION}" >> "$GITHUB_ENV"
+          echo "Resolved SRC_DIR=$SRC_DIR | Version=$VERSION"
 
       - name: Configure Android release signing
         shell: bash
@@ -148,9 +83,8 @@ jobs:
         working-directory: ${{ env.SRC_DIR }}
         run: |
           flutter build apk --release --target-platform android-arm64 ${ALLOW_DEBUG_SIGN:-}
-          VERSION="${{ needs.plan.outputs.version }}"
           mkdir -p "$GITHUB_WORKSPACE/android_out"
-          APK_NAME="likedin-arm64-v${VERSION}.apk"
+          APK_NAME="likedin-arm64-v${APP_VERSION}.apk"
           cp build/app/outputs/flutter-apk/app-release.apk "$GITHUB_WORKSPACE/android_out/$APK_NAME"
           cd "$GITHUB_WORKSPACE/android_out"
           sha256sum "$APK_NAME" > "${APK_NAME}.sha256"
@@ -161,111 +95,20 @@ jobs:
           name: Likedin-Android-ARM64
           path: android_out/*
 
-  build-windows:
-    name: Build Windows x64
-    needs: plan
-    if: needs.plan.outputs.run_windows == 'true'
-    runs-on: windows-latest
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Install unzip
-        shell: pwsh
-        run: choco install unzip -y
-
-      - name: Set up Flutter
-        uses: subosito/flutter-action@v2
-        with:
-          channel: 'stable'
-          architecture: x64
-
-      - name: Locate or extract Likedin source
-        shell: pwsh
-        run: |
-          $zip = Get-ChildItem -Path . -Filter "Likedin_v*.zip" | Sort-Object Name -Descending | Select-Object -First 1
-          if ($zip) {
-            Write-Host "Extracting $($zip.Name)..."
-            Expand-Archive -Path $zip.FullName -DestinationPath build_src -Force
-            $inner = Get-ChildItem -Path build_src -Directory | Select-Object -First 1
-            "SRC_DIR=$($inner.FullName)" | Out-File -FilePath $env:GITHUB_ENV -Append
-          } else {
-            "SRC_DIR=$PWD" | Out-File -FilePath $env:GITHUB_ENV -Append
-          }
-
-      - name: Enable Windows desktop & generate runner
-        shell: pwsh
-        working-directory: ${{ env.SRC_DIR }}
-        run: |
-          flutter config --enable-windows-desktop
-          if (-not (Test-Path "windows")) {
-            flutter create --platforms=windows --project-name likedin .
-          }
-          flutter pub get
-
-      - name: Analyze & build Windows release
-        shell: pwsh
-        working-directory: ${{ env.SRC_DIR }}
-        env:
-          CMAKE_POLICY_VERSION_MINIMUM: "3.5"
-        run: |
-          flutter analyze --no-fatal-infos
-          flutter build windows --release
-
-      - name: Package portable Windows ZIP
-        shell: pwsh
-        working-directory: ${{ env.SRC_DIR }}
-        run: |
-          $ver = "${{ needs.plan.outputs.version }}"
-          New-Item -ItemType Directory -Force -Path "$env:GITHUB_WORKSPACE\windows_out" | Out-Null
-          Compress-Archive -Path "build\windows\x64\runner\Release\*" -DestinationPath "$env:GITHUB_WORKSPACE\windows_out\Likedin-Windows-x64-v$ver.zip" -Force
-
-      - name: Upload Windows x64 artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: Likedin-Windows-x64
-          path: windows_out/*
-
-  publish-release:
-    name: Publish GitHub Release
-    needs: [ plan, build-android, build-windows ]
-    if: >
-      always() &&
-      needs.plan.result == 'success' &&
-      (needs.build-android.result == 'success' || needs.build-android.result == 'skipped') &&
-      (needs.build-windows.result == 'success' || needs.build-windows.result == 'skipped') &&
-      (needs.plan.outputs.run_android == 'true' || needs.plan.outputs.run_windows == 'true')
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Extract RELEASE_NOTES.md
+      - name: Prepare release notes
         shell: bash
         run: |
-          ZIP_FILE=$(ls -1 Likedin_v*.zip 2>/dev/null | sort -V | tail -n 1 || true)
-          if [ -n "$ZIP_FILE" ]; then
-            unzip -q "$ZIP_FILE" -d notes_src
-            NOTES=$(find notes_src -maxdepth 2 -name RELEASE_NOTES.md | head -n 1 || true)
-            if [ -n "$NOTES" ]; then
-              cp "$NOTES" RELEASE_NOTES.md
-            fi
+          if [ -f "$SRC_DIR/RELEASE_NOTES.md" ]; then
+            cp "$SRC_DIR/RELEASE_NOTES.md" "$GITHUB_WORKSPACE/RELEASE_NOTES.md"
+          else
+            echo "Likedin ${TAG_NAME}" > "$GITHUB_WORKSPACE/RELEASE_NOTES.md"
           fi
-          if [ ! -f RELEASE_NOTES.md ]; then
-            echo "Likedin ${{ needs.plan.outputs.tag_name }}" > RELEASE_NOTES.md
-          fi
-
-      - name: Download built release assets
-        uses: actions/download-artifact@v4
-        with:
-          path: release_assets
-          merge-multiple: true
 
       - name: Create or update GitHub Release
         uses: softprops/action-gh-release@v3
         with:
-          tag_name: ${{ needs.plan.outputs.tag_name }}
-          name: Likedin ${{ needs.plan.outputs.tag_name }}
+          tag_name: ${{ env.TAG_NAME }}
+          name: Likedin ${{ env.TAG_NAME }}
           body_path: RELEASE_NOTES.md
-          make_latest: ${{ needs.plan.outputs.make_latest }}
-          files: release_assets/*
+          make_latest: 'true'
+          files: android_out/*
