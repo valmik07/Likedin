@@ -1,0 +1,95 @@
+name: Build & Release Likedin (Windows)
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    name: Build & Release Likedin Windows x64
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install unzip
+        shell: pwsh
+        run: choco install unzip -y
+
+      - name: Set up Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: 'stable'
+          architecture: x64
+
+      - name: Locate or extract Likedin source & resolve version
+        shell: pwsh
+        run: |
+          $zip = Get-ChildItem -Path . -Filter "Likedin_v*.zip" | Sort-Object Name -Descending | Select-Object -First 1
+          if ($zip) {
+            Write-Host "Extracting $($zip.Name)..."
+            Expand-Archive -Path $zip.FullName -DestinationPath build_src -Force
+            $inner = Get-ChildItem -Path build_src -Directory | Select-Object -First 1
+            $srcDir = $inner.FullName
+          } else {
+            $srcDir = $PWD.Path
+          }
+          $verLine = Select-String -Path "$srcDir\pubspec.yaml" -Pattern '^version:\s*(\S+)' | Select-Object -First 1
+          $version = $verLine.Matches[0].Groups[1].Value.Trim()
+          "SRC_DIR=$srcDir" | Out-File -FilePath $env:GITHUB_ENV -Append
+          "APP_VERSION=$version" | Out-File -FilePath $env:GITHUB_ENV -Append
+          "TAG_NAME=v$version-windows" | Out-File -FilePath $env:GITHUB_ENV -Append
+          Write-Host "Resolved SRC_DIR=$srcDir | Version=$version"
+
+      - name: Enable Windows desktop & generate runner
+        shell: pwsh
+        working-directory: ${{ env.SRC_DIR }}
+        run: |
+          flutter config --enable-windows-desktop
+          if (-not (Test-Path "windows")) {
+            flutter create --platforms=windows --project-name likedin .
+          }
+          flutter pub get
+
+      - name: Analyze, test & build Windows release
+        shell: pwsh
+        working-directory: ${{ env.SRC_DIR }}
+        env:
+          CMAKE_POLICY_VERSION_MINIMUM: "3.5"
+        run: |
+          flutter analyze --no-fatal-infos
+          flutter test
+          flutter build windows --release
+
+      - name: Package portable Windows ZIP
+        shell: pwsh
+        working-directory: ${{ env.SRC_DIR }}
+        run: |
+          $outDir = "$env:GITHUB_WORKSPACE\windows_out"
+          New-Item -ItemType Directory -Force -Path $outDir | Out-Null
+          $zipName = "Likedin-Windows-x64-v$($env:APP_VERSION).zip"
+          Compress-Archive -Path "build\windows\x64\runner\Release\*" -DestinationPath "$outDir\$zipName" -Force
+          if (Test-Path "RELEASE_NOTES.md") {
+            Copy-Item "RELEASE_NOTES.md" "$env:GITHUB_WORKSPACE\RELEASE_NOTES.md" -Force
+          } else {
+            "Likedin Windows $($env:TAG_NAME)" | Out-File -FilePath "$env:GITHUB_WORKSPACE\RELEASE_NOTES.md" -Encoding utf8
+          }
+
+      - name: Upload Windows x64 artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Likedin-Windows-x64
+          path: windows_out/*
+
+      - name: Publish Windows GitHub Release
+        uses: softprops/action-gh-release@v3
+        with:
+          tag_name: ${{ env.TAG_NAME }}
+          name: Likedin Windows v${{ env.APP_VERSION }}
+          body_path: RELEASE_NOTES.md
+          make_latest: 'false'
+          files: windows_out/*
