@@ -33,32 +33,42 @@ jobs:
       - name: Locate & extract Windows source ZIP & resolve version
         shell: pwsh
         run: |
+          $searchTargets = @(
+            @{ Path = "windows"; Filter = "Likedin_Windows_*.zip" },
+            @{ Path = "windows"; Filter = "*.zip" },
+            @{ Path = "windows_builds"; Filter = "Likedin_Windows_*.zip" },
+            @{ Path = "."; Filter = "Likedin_Windows_*.zip" },
+            @{ Path = "."; Filter = "Likedin_v*.zip" }
+          )
           $zip = $null
-          if (Test-Path "windows") {
-            $zip = Get-ChildItem -Path "windows" -Filter "Likedin_Windows_*.zip" -ErrorAction SilentlyContinue | Sort-Object Name -Descending | Select-Object -First 1
-            if (-not $zip) {
-              $zip = Get-ChildItem -Path "windows" -Filter "*.zip" -ErrorAction SilentlyContinue | Sort-Object Name -Descending | Select-Object -First 1
+          foreach ($t in $searchTargets) {
+            if (Test-Path $t.Path) {
+              $zip = Get-ChildItem -Path $t.Path -Filter $t.Filter -File -ErrorAction SilentlyContinue |
+                Sort-Object Name -Descending |
+                Select-Object -First 1
+              if ($zip) { break }
             }
-          }
-          if (-not $zip) {
-            $zip = Get-ChildItem -Path . -Filter "Likedin_v*.zip" -ErrorAction SilentlyContinue | Sort-Object Name -Descending | Select-Object -First 1
           }
           if ($zip) {
             Write-Host "Extracting $($zip.FullName)..."
             if (Test-Path "build_src") { Remove-Item -Recurse -Force "build_src" }
             Expand-Archive -Path $zip.FullName -DestinationPath build_src -Force
             $inner = Get-ChildItem -Path build_src -Directory | Select-Object -First 1
-            $srcDir = $inner.FullName
-          } else {
+            $srcDir = if ($inner) { $inner.FullName } else { (Resolve-Path "build_src").Path }
+          } elseif (Test-Path "pubspec.yaml") {
             $srcDir = $PWD.Path
+          } else {
+            Write-Host "Repository root contents:"
+            Get-ChildItem -Force | Format-Table Name, Mode
+            throw "No Windows ZIP found. Upload Likedin_Windows_*.zip into the windows/ folder."
           }
           $verLine = Select-String -Path "$srcDir\pubspec.yaml" -Pattern '^version:\s*(\S+)' | Select-Object -First 1
+          if (-not $verLine) { throw "Could not read version from $srcDir\pubspec.yaml" }
           $version = $verLine.Matches[0].Groups[1].Value.Trim()
           "SRC_DIR=$srcDir" | Out-File -FilePath $env:GITHUB_ENV -Append
           "APP_VERSION=$version" | Out-File -FilePath $env:GITHUB_ENV -Append
           "TAG_NAME=v$version-windows" | Out-File -FilePath $env:GITHUB_ENV -Append
           Write-Host "Resolved SRC_DIR=$srcDir | Version=$version"
-
       - name: Enable Windows desktop & generate runner
         shell: pwsh
         working-directory: ${{ env.SRC_DIR }}
