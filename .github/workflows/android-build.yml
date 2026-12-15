@@ -36,16 +36,38 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          ZIP_FILE=$(ls -1t android/Likedin_Android_*.zip android/*.zip Likedin_v*.zip 2>/dev/null | head -n 1 || true)
+          shopt -s nullglob
+          CANDIDATES=(
+            android/Likedin_Android_*.zip
+            android/*.zip
+            android_builds/Likedin_Android_*.zip
+            Likedin_Android_*.zip
+            Likedin_v*.zip
+          )
+          ZIP_FILE=""
+          if [ "${#CANDIDATES[@]}" -gt 0 ]; then
+            ZIP_FILE=$(ls -1t "${CANDIDATES[@]}" | head -n 1)
+          fi
+
           if [ -n "$ZIP_FILE" ]; then
             echo "Extracting $ZIP_FILE..."
             rm -rf build_src
             mkdir -p build_src
             unzip -q "$ZIP_FILE" -d build_src
-            SRC_DIR=$(find build_src -mindepth 1 -maxdepth 1 -type d | head -n 1)
-          else
+            PUBSPEC=$(find build_src -maxdepth 2 -name pubspec.yaml | head -n 1)
+            if [ -z "$PUBSPEC" ]; then
+              echo "::error::Extracted archive $ZIP_FILE does not contain pubspec.yaml."
+              exit 1
+            fi
+            SRC_DIR=$(dirname "$PUBSPEC")
+          elif [ -f "pubspec.yaml" ] && [ -f "android/gradlew" ]; then
             SRC_DIR="$PWD"
+          else
+            echo "::error::No Android ZIP found. Upload Likedin_Android_*.zip into the lowercase android/ folder."
+            ls -la
+            exit 1
           fi
+
           chmod +x "$SRC_DIR/android/gradlew"
           APP_VERSION=$(grep -E '^version:' "$SRC_DIR/pubspec.yaml" | head -n 1 | awk '{print $2}' | tr -d '\r')
           echo "SRC_DIR=$SRC_DIR" >> "$GITHUB_ENV"
