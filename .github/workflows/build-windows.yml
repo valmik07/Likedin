@@ -3,6 +3,10 @@ name: Build & Release Likedin (Windows)
 on:
   push:
     branches: [ main ]
+    paths:
+      - 'windows/Likedin_Windows_*.zip'
+      - 'windows/*.zip'
+      - '.github/workflows/build-windows.yml'
   workflow_dispatch:
 
 permissions:
@@ -26,12 +30,22 @@ jobs:
           channel: 'stable'
           architecture: x64
 
-      - name: Locate or extract Likedin source & resolve version
+      - name: Locate & extract Windows source ZIP & resolve version
         shell: pwsh
         run: |
-          $zip = Get-ChildItem -Path . -Filter "Likedin_v*.zip" | Sort-Object Name -Descending | Select-Object -First 1
+          $zip = $null
+          if (Test-Path "windows") {
+            $zip = Get-ChildItem -Path "windows" -Filter "Likedin_Windows_*.zip" -ErrorAction SilentlyContinue | Sort-Object Name -Descending | Select-Object -First 1
+            if (-not $zip) {
+              $zip = Get-ChildItem -Path "windows" -Filter "*.zip" -ErrorAction SilentlyContinue | Sort-Object Name -Descending | Select-Object -First 1
+            }
+          }
+          if (-not $zip) {
+            $zip = Get-ChildItem -Path . -Filter "Likedin_v*.zip" -ErrorAction SilentlyContinue | Sort-Object Name -Descending | Select-Object -First 1
+          }
           if ($zip) {
-            Write-Host "Extracting $($zip.Name)..."
+            Write-Host "Extracting $($zip.FullName)..."
+            if (Test-Path "build_src") { Remove-Item -Recurse -Force "build_src" }
             Expand-Archive -Path $zip.FullName -DestinationPath build_src -Force
             $inner = Get-ChildItem -Path build_src -Directory | Select-Object -First 1
             $srcDir = $inner.FullName
@@ -70,6 +84,7 @@ jobs:
             Set-Content "windows\runner\Runner.rc" $rc -NoNewline
           }
           flutter pub get
+
       - name: Analyze, test & build Windows release
         shell: pwsh
         working-directory: ${{ env.SRC_DIR }}
@@ -87,6 +102,9 @@ jobs:
           $outDir = "$env:GITHUB_WORKSPACE\windows_out"
           New-Item -ItemType Directory -Force -Path $outDir | Out-Null
 
+          if (Test-Path "windows_installer\likedin.ico") {
+            Copy-Item "windows_installer\likedin.ico" "build\windows\x64\runner\Release\likedin.ico" -Force
+          }
           $zipName = "Likedin-Windows-x64-v$($env:APP_VERSION).zip"
           Compress-Archive -Path "build\windows\x64\runner\Release\*" -DestinationPath "$outDir\$zipName" -Force
 
@@ -96,6 +114,12 @@ jobs:
           }
           if ((Test-Path $iscc) -and (Test-Path "windows_installer\likedin_setup.iss")) {
             & $iscc "/DMyAppVersion=$($env:APP_VERSION)" "/DMySourceDir=$PWD\build\windows\x64\runner\Release" "/DMyOutputDir=$outDir" "windows_installer\likedin_setup.iss"
+            $setupExe = Get-ChildItem -Path $outDir -Filter "Likedin-Setup-x64-*.exe" | Select-Object -First 1
+            if ($setupExe) {
+              $hash = (Get-FileHash -Path $setupExe.FullName -Algorithm SHA256).Hash.ToLower()
+              "$hash  $($setupExe.Name)" | Out-File -FilePath "$($setupExe.FullName).sha256" -Encoding ascii -NoNewline
+              Write-Host "Generated SHA-256 checksum: $($setupExe.Name).sha256"
+            }
           } else {
             Write-Warning "ISCC.exe or windows_installer/likedin_setup.iss not found; portable ZIP only."
           }
