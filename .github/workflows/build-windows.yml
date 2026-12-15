@@ -53,8 +53,23 @@ jobs:
           if (-not (Test-Path "windows")) {
             flutter create --platforms=windows --project-name likedin .
           }
+          if (Test-Path "windows_installer\likedin.ico") {
+            New-Item -ItemType Directory -Force -Path "windows\runner\resources" | Out-Null
+            Copy-Item "windows_installer\likedin.ico" "windows\runner\resources\app_icon.ico" -Force
+            Write-Host "Applied custom Likedin Windows app icon (app_icon.ico)."
+          }
+          if (Test-Path "windows\runner\main.cpp") {
+            $mainCpp = Get-Content "windows\runner\main.cpp" -Raw
+            $mainCpp = $mainCpp -replace 'L"likedin"', 'L"Likedin"'
+            Set-Content "windows\runner\main.cpp" $mainCpp -NoNewline
+          }
+          if (Test-Path "windows\runner\Runner.rc") {
+            $rc = Get-Content "windows\runner\Runner.rc" -Raw
+            $rc = $rc -replace '"com\.example"', '"Likedin"'
+            $rc = $rc -replace '"likedin\.exe"', '"Likedin"'
+            Set-Content "windows\runner\Runner.rc" $rc -NoNewline
+          }
           flutter pub get
-
       - name: Analyze, test & build Windows release
         shell: pwsh
         working-directory: ${{ env.SRC_DIR }}
