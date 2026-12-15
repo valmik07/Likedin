@@ -3,6 +3,10 @@ name: Build & Release Likedin (Android)
 on:
   push:
     branches: [ main ]
+    paths:
+      - 'android/Likedin_Android_*.zip'
+      - 'android/*.zip'
+      - '.github/workflows/build-android.yml'
   workflow_dispatch:
 
 permissions:
@@ -10,7 +14,7 @@ permissions:
 
 jobs:
   build-android:
-    name: Build & Release Android ARM64 APK
+    name: Build & Release Likedin Android (ARM64)
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -22,35 +26,34 @@ jobs:
           distribution: 'temurin'
           java-version: '17'
 
-      - name: Set up Gradle cache
-        uses: gradle/actions/setup-gradle@v4
-
       - name: Set up Flutter
         uses: subosito/flutter-action@v2
         with:
           channel: 'stable'
-          cache: true
+          architecture: x64
 
-      - name: Locate or extract Likedin source & resolve version
+      - name: Locate & extract Android source ZIP & resolve version
         shell: bash
         run: |
-          ZIP_FILE=$(ls -1 Likedin_v*.zip 2>/dev/null | sort -V | tail -n 1 || true)
+          set -euo pipefail
+          ZIP_FILE=$(ls -1t android/Likedin_Android_*.zip android/*.zip Likedin_v*.zip 2>/dev/null | head -n 1 || true)
           if [ -n "$ZIP_FILE" ]; then
             echo "Extracting $ZIP_FILE..."
+            rm -rf build_src
+            mkdir -p build_src
             unzip -q "$ZIP_FILE" -d build_src
-            INNER=$(find build_src -mindepth 1 -maxdepth 1 -type d | head -n 1)
-            SRC_DIR="$PWD/$INNER"
+            SRC_DIR=$(find build_src -mindepth 1 -maxdepth 1 -type d | head -n 1)
           else
             SRC_DIR="$PWD"
           fi
-
-          VERSION=$(grep -E '^version:' "$SRC_DIR/pubspec.yaml" | head -n 1 | awk '{print $2}' | tr -d '\r')
+          chmod +x "$SRC_DIR/android/gradlew"
+          APP_VERSION=$(grep -E '^version:' "$SRC_DIR/pubspec.yaml" | head -n 1 | awk '{print $2}' | tr -d '\r')
           echo "SRC_DIR=$SRC_DIR" >> "$GITHUB_ENV"
-          echo "APP_VERSION=$VERSION" >> "$GITHUB_ENV"
-          echo "TAG_NAME=v${VERSION}" >> "$GITHUB_ENV"
-          echo "Resolved SRC_DIR=$SRC_DIR | Version=$VERSION"
+          echo "APP_VERSION=$APP_VERSION" >> "$GITHUB_ENV"
+          echo "TAG_NAME=v$APP_VERSION" >> "$GITHUB_ENV"
+          echo "Resolved SRC_DIR=$SRC_DIR | Version=$APP_VERSION"
 
-      - name: Configure Android release signing
+      - name: Configure Android release keystore
         shell: bash
         working-directory: ${{ env.SRC_DIR }}
         env:
@@ -59,76 +62,57 @@ jobs:
           ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
           ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
-          if [ -n "$ANDROID_KEYSTORE_BASE64" ]; then
+          set -euo pipefail
+          if [ -n "${ANDROID_KEYSTORE_BASE64:-}" ]; then
             echo "$ANDROID_KEYSTORE_BASE64" | base64 --decode > android/app/upload-keystore.jks
-            cat <<EOF > android/key.properties
-          storePassword=$ANDROID_KEYSTORE_PASSWORD
-          keyPassword=$ANDROID_KEY_PASSWORD
-          keyAlias=$ANDROID_KEY_ALIAS
+            cat > android/key.properties <<EOF
           storeFile=upload-keystore.jks
+          storePassword=${ANDROID_KEYSTORE_PASSWORD}
+          keyAlias=${ANDROID_KEY_ALIAS}
+          keyPassword=${ANDROID_KEY_PASSWORD}
           EOF
+            echo "Release signing keystore configured."
           else
-            echo "::warning::ANDROID_KEYSTORE_BASE64 secret not set; falling back to debug release signing."
-            echo "ALLOW_DEBUG_SIGN=-PallowDebugReleaseSigning=true" >> "$GITHUB_ENV"
+            echo "::warning::ANDROID_KEYSTORE_BASE64 secret not set; falling back to allowDebugReleaseSigning=true."
+            echo "EXTRA_GRADLE_ARGS=-PallowDebugReleaseSigning=true" >> "$GITHUB_ENV"
           fi
 
-      - name: Install dependencies, analyze & test
+      - name: Fetch dependencies, analyze & test
         shell: bash
         working-directory: ${{ env.SRC_DIR }}
         run: |
-          chmod +x android/gradlew
           flutter pub get
           flutter analyze --no-fatal-infos
           flutter test
 
-      - name: Build ARM64 APK & SHA-256 checksum
+      - name: Build ARM64 release APK & SHA-256 checksum
         shell: bash
         working-directory: ${{ env.SRC_DIR }}
         run: |
-          MAX_ATTEMPTS=4
-          DELAY=15
-          ATTEMPT=1
-          while true; do
-            echo "Android release build attempt $ATTEMPT of $MAX_ATTEMPTS..."
-            if flutter build apk --release --target-platform android-arm64 ${ALLOW_DEBUG_SIGN:-}; then
-              break
-            fi
-            if [ "$ATTEMPT" -ge "$MAX_ATTEMPTS" ]; then
-              echo "::error::Android APK build failed after $MAX_ATTEMPTS attempts."
-              exit 1
-            fi
-            echo "::warning::Gradle build failed (attempt $ATTEMPT/$MAX_ATTEMPTS). Waiting ${DELAY}s before retrying..."
-            sleep "$DELAY"
-            DELAY=$((DELAY * 2))
-            ATTEMPT=$((ATTEMPT + 1))
-          done
-
-          mkdir -p "$GITHUB_WORKSPACE/android_out"
+          set -euo pipefail
+          flutter build apk --release --target-platform android-arm64 --obfuscate --split-debug-info=build/debug-info ${EXTRA_GRADLE_ARGS:-}
+          OUT_DIR="$GITHUB_WORKSPACE/android_out"
+          mkdir -p "$OUT_DIR"
           APK_NAME="likedin-arm64-v${APP_VERSION}.apk"
-          cp build/app/outputs/flutter-apk/app-release.apk "$GITHUB_WORKSPACE/android_out/$APK_NAME"
-          cd "$GITHUB_WORKSPACE/android_out"
-          sha256sum "$APK_NAME" > "${APK_NAME}.sha256"
+          cp build/app/outputs/flutter-apk/app-release.apk "$OUT_DIR/$APK_NAME"
+          (cd "$OUT_DIR" && sha256sum "$APK_NAME" > "${APK_NAME}.sha256")
+          if [ -f "RELEASE_NOTES.md" ]; then
+            cp RELEASE_NOTES.md "$GITHUB_WORKSPACE/RELEASE_NOTES.md"
+          else
+            echo "Likedin Android v${APP_VERSION}" > "$GITHUB_WORKSPACE/RELEASE_NOTES.md"
+          fi
 
-      - name: Upload Android release artifact
+      - name: Upload Android ARM64 artifacts
         uses: actions/upload-artifact@v4
         with:
           name: Likedin-Android-ARM64
           path: android_out/*
 
-      - name: Prepare release notes
-        shell: bash
-        run: |
-          if [ -f "$SRC_DIR/RELEASE_NOTES.md" ]; then
-            cp "$SRC_DIR/RELEASE_NOTES.md" "$GITHUB_WORKSPACE/RELEASE_NOTES.md"
-          else
-            echo "Likedin ${TAG_NAME}" > "$GITHUB_WORKSPACE/RELEASE_NOTES.md"
-          fi
-
-      - name: Create or update GitHub Release
+      - name: Publish Android GitHub Release
         uses: softprops/action-gh-release@v3
         with:
           tag_name: ${{ env.TAG_NAME }}
-          name: Likedin ${{ env.TAG_NAME }}
+          name: Likedin v${{ env.APP_VERSION }}
           body_path: RELEASE_NOTES.md
           make_latest: 'true'
           files: android_out/*
