@@ -39,8 +39,6 @@ jobs:
           flutter --version
           FLUTTER_VER=$(flutter --version | head -n 1 | tr -d '\r')
           echo "FLUTTER_VER=$FLUTTER_VER" >> "$GITHUB_ENV"
-          mkdir -p "$GITHUB_WORKSPACE/profile_out"
-          flutter --version > "$GITHUB_WORKSPACE/profile_out/FLUTTER_VERSION.txt"
           echo "Recorded Flutter version: $FLUTTER_VER"
 
       - name: Locate & extract Android source ZIP & resolve version
@@ -116,32 +114,6 @@ jobs:
           flutter analyze --no-fatal-infos
           flutter test
 
-      - name: Build ARM64 & ARMv7 profile APKs (for real-phone testing)
-        shell: bash
-        working-directory: ${{ env.SRC_DIR }}
-        run: |
-          set -euo pipefail
-          PROFILE_DIR="$GITHUB_WORKSPACE/profile_out"
-          mkdir -p "$PROFILE_DIR"
-
-          # 64-bit ARM64 profile APK
-          LIKEDIN_TARGET_ABI=arm64-v8a flutter build apk --profile --target-platform android-arm64 --dart-define="LIKEDIN_FLUTTER_VERSION=${FLUTTER_VER}"
-          ARM64_PROFILE="likedin-arm64-profile-v${APP_VERSION}.apk"
-          cp build/app/outputs/flutter-apk/app-profile.apk "$PROFILE_DIR/$ARM64_PROFILE"
-          (cd "$PROFILE_DIR" && sha256sum "$ARM64_PROFILE" > "${ARM64_PROFILE}.sha256")
-
-          # 32-bit ARMv7 profile APK (for older 32-bit Vivo devices)
-          LIKEDIN_TARGET_ABI=armeabi-v7a flutter build apk --profile --target-platform android-arm --dart-define="LIKEDIN_FLUTTER_VERSION=${FLUTTER_VER}"
-          ARMV7_PROFILE="likedin-armeabi-v7a-profile-v${APP_VERSION}.apk"
-          cp build/app/outputs/flutter-apk/app-profile.apk "$PROFILE_DIR/$ARMV7_PROFILE"
-          (cd "$PROFILE_DIR" && sha256sum "$ARMV7_PROFILE" > "${ARMV7_PROFILE}.sha256")
-
-      - name: Upload Android Profile APK artifacts
-        uses: actions/upload-artifact@v4
-        with:
-          name: Likedin-Android-Profile-APKs
-          path: profile_out/*
-
       - name: Build ARM64 release APK & SHA-256 checksum
         shell: bash
         working-directory: ${{ env.SRC_DIR }}
@@ -165,6 +137,7 @@ jobs:
         with:
           name: Likedin-Android-ARM64
           path: android_out/*
+          retention-days: 7
 
       - name: Publish Android GitHub Release
         uses: softprops/action-gh-release@v3
